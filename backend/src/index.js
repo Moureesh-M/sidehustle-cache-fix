@@ -1,107 +1,194 @@
 const express = require('express');
 const { PrismaClient } = require('@prisma/client');
 const cors = require('cors');
+require('dotenv').config();
+const { CacheService, CACHE_KEYS } = require('./services/cacheService');
 
 const app = express();
 const prisma = new PrismaClient();
+const cache = new CacheService(30000);
 
 app.use(cors());
 app.use(express.json());
 
+function toTaskId(value) {
+  const id = Number.parseInt(value, 10);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
 
-const cache = new Map();
+function handleServerError(res, message, err) {
+  console.error(message, err);
+  return res.status(500).json({ error: message });
+}
+
+function validateTaskPayload(payload, partial = false) {
+  const errors = [];
+  const normalized = {};
+
+  if (!partial || payload.title !== undefined) {
+    if (typeof payload.title !== 'string' || payload.title.trim().length === 0) {
+      errors.push('title must be a non-empty string');
+    } else {
+      normalized.title = payload.title.trim();
+    }
+  }
+
+  if (!partial || payload.description !== undefined) {
+    if (
+      typeof payload.description !== 'string' ||
+      payload.description.trim().length === 0
+    ) {
+      errors.push('description must be a non-empty string');
+    } else {
+      normalized.description = payload.description.trim();
+    }
+  }
+
+  if (!partial || payload.price !== undefined) {
+    const parsedPrice = Number.parseFloat(payload.price);
+    if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+      errors.push('price must be a valid non-negative number');
+    } else {
+      normalized.price = parsedPrice;
+    }
+  }
+
+  if (partial && Object.keys(normalized).length === 0) {
+    errors.push('at least one field must be provided for update');
+  }
+
+  return { errors, normalized };
+}
 
 // GET /tasks
 app.get('/tasks', async (req, res) => {
   try {
-    // BUG 2: Global cache key logic (Used for EVERYTHING)
-    const cacheKey = 'global_data_key';
-    
-    if (cache.has(cacheKey)) {
-      console.log('Serving from cache');
-      const cachedResult = cache.get(cacheKey);
-      // BUG 4: Missing await simulation -> If store promise, wait for it here
-      // But let's say the student forgets to even wait for it here or the code fails
-      return res.status(200).json(cachedResult);
+    const cachedTasks = cache.get(CACHE_KEYS.tasksList);
+    if (Array.isArray(cachedTasks)) {
+      return res.status(200).json(cachedTasks);
     }
 
-    // BUG 4: Missing await (Promise stored in cache)
-    const tasksPromise = prisma.task.findMany();
-    cache.set(cacheKey, tasksPromise); 
-    
-    const tasks = await tasksPromise;
-    res.status(200).json(tasks);
+    const tasks = await prisma.task.findMany({
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (Array.isArray(tasks)) {
+      cache.set(CACHE_KEYS.tasksList, tasks);
+    }
+
+    return res.status(200).json(tasks);
   } catch (err) {
-    // BUG 8: Errors swallowed
-    console.log('Error fetching tasks', err);
+    return handleServerError(res, 'Failed to fetch tasks', err);
   }
 });
 
 // GET /tasks/:id
 app.get('/tasks/:id', async (req, res) => {
-  const { id } = req.params;
-  const cacheKey = `task_${id}`;
+  const id = toTaskId(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: 'Invalid task id' });
+  }
 
   try {
-    if (cache.has(cacheKey)) {
-      // BUG 5: Null values cached permanently
-      // If we cached null, we just return it
-      return res.status(200).json(cache.get(cacheKey));
+    const key = CACHE_KEYS.taskById(id);
+    const cachedTask = cache.get(key);
+    if (cachedTask && typeof cachedTask === 'object') {
+      return res.status(200).json(cachedTask);
     }
 
     const task = await prisma.task.findUnique({
-      where: { id: parseInt(id) }
+      where: { id },
     });
 
-    // BUG 5: Cached even if null
-    cache.set(cacheKey, task);
-    
-    // BUG 6: Wrong status codes (200 everywhere)
-    res.status(200).json(task);
+    if (!task) {
+      return res.status(404).json({ error: 'Task not found' });
+    }
+
+    cache.set(key, task);
+    return res.status(200).json(task);
   } catch (err) {
-    console.log('Error fetching task', err);
+    return handleServerError(res, 'Failed to fetch task', err);
   }
 });
 
 // POST /tasks
 app.post('/tasks', async (req, res) => {
-  const { title, description, price } = req.body;
+  const { errors, normalized } = validateTaskPayload(req.body || {});
+  if (errors.length > 0) {
+    return res.status(400).json({ error: 'Invalid request body', details: errors });
+  }
+
   try {
     const newTask = await prisma.task.create({
-      data: { title, description, price: parseFloat(price) }
+      data: normalized,
     });
 
-    // BUG 4: Missing await simulation - storing a promise
-    // Wait, if I use the return value it's fine. 
-    // Let's just create a messy caching logic here too
-    // Note: No invalidation of the 'all_tasks_data' key here
-    
-    // BUG 6: Wrong status code (should be 201)
-    res.status(200).json(newTask);
+    cache.delete(CACHE_KEYS.tasksList);
+    cache.set(CACHE_KEYS.taskById(newTask.id), newTask);
+
+    return res.status(201).json(newTask);
   } catch (err) {
-    console.log('Error creating task', err);
+    return handleServerError(res, 'Failed to create task', err);
+  }
+});
+
+// PUT /tasks/:id
+app.put('/tasks/:id', async (req, res) => {
+  const id = toTaskId(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: 'Invalid task id' });
+  }
+
+  const { errors, normalized } = validateTaskPayload(req.body || {}, true);
+  if (errors.length > 0) {
+    return res.status(400).json({ error: 'Invalid request body', details: errors });
+  }
+
+  try {
+    const updatedTask = await prisma.task.update({
+      where: { id },
+      data: normalized,
+    });
+
+    cache.delete(CACHE_KEYS.tasksList);
+    cache.set(CACHE_KEYS.taskById(id), updatedTask);
+
+    return res.status(200).json(updatedTask);
+  } catch (err) {
+    if (err && err.code === 'P2025') {
+      return res.status(404).json({ error: 'Task not found' });
+    }
+
+    return handleServerError(res, 'Failed to update task', err);
   }
 });
 
 // DELETE /tasks/:id
 app.delete('/tasks/:id', async (req, res) => {
-  const { id } = req.params;
+  const id = toTaskId(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: 'Invalid task id' });
+  }
+
   try {
     await prisma.task.delete({
-      where: { id: parseInt(id) }
+      where: { id },
     });
 
-    // BUG 1: Cache NOT invalidated after delete!
-    // The list in 'all_tasks_data' and 'task_id' still exist
-    
-    // BUG 6: Wrong status code (should be 204 or 200 with message)
-    res.status(200).json({ message: 'Deleted' });
+    cache.delete(CACHE_KEYS.tasksList);
+    cache.delete(CACHE_KEYS.taskById(id));
+
+    return res.status(204).send();
   } catch (err) {
-    console.log('Error deleting task', err);
+    if (err && err.code === 'P2025') {
+      return res.status(404).json({ error: 'Task not found' });
+    }
+
+    return handleServerError(res, 'Failed to delete task', err);
   }
 });
 
-const PORT = 5000;
+const PORT = Number.parseInt(process.env.PORT, 10) || 5000;
 app.listen(PORT, () => {
-  console.log(`Broken Server running on http://localhost:${PORT}`);
+  console.log(`Server running on http://localhost:${PORT}`);
 });
